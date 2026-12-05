@@ -1,17 +1,25 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { workspaceServices } from '../services/workspaceServices';
 import { getProviderDisplayName } from '../utils/modelDiscovery';
+import { loadWorkspaceDmMessages, saveWorkspaceDmMessages } from '../utils/dmStorage';
 import { Send, Trash2, AlertCircle, Bot, User, Loader2, Download, Database, Server, ShieldCheck } from 'lucide-react';
 import MarkdownRenderer from './MarkdownRenderer';
 
 export default function DMAgentTab({ activeWorkspaceId, workspaces }) {
-  const [messages, setMessages] = useState([]);
+  const [chatState, setChatState] = useState(() => ({
+    workspaceId: activeWorkspaceId || null,
+    messages: loadWorkspaceDmMessages(activeWorkspaceId),
+  }));
   const [inputValue, setInputValue] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [config, setConfig] = useState(null);
 
   const messagesEndRef = useRef(null);
+  const activeWorkspaceRef = useRef(activeWorkspaceId);
+  activeWorkspaceRef.current = activeWorkspaceId;
+
+  const messages = chatState.workspaceId === activeWorkspaceId ? chatState.messages : [];
 
   // Auto-scroll helper
   const scrollToBottom = () => {
@@ -22,12 +30,24 @@ export default function DMAgentTab({ activeWorkspaceId, workspaces }) {
     scrollToBottom();
   }, [messages, loading]);
 
-  // Reset conversation and fetch config on workspace change
+  // Hydrate conversation atomically only when activeWorkspaceId changes
   useEffect(() => {
-    setMessages([]);
     setError(null);
     setInputValue('');
-    
+    setLoading(false);
+
+    if (activeWorkspaceId) {
+      setChatState({
+        workspaceId: activeWorkspaceId,
+        messages: loadWorkspaceDmMessages(activeWorkspaceId),
+      });
+    } else {
+      setChatState({ workspaceId: null, messages: [] });
+    }
+  }, [activeWorkspaceId]);
+
+  // Sync workspace AI config display when workspace or config list updates
+  useEffect(() => {
     if (activeWorkspaceId) {
       const ws = workspaces.find(w => w.id === activeWorkspaceId);
       if (ws) {
@@ -42,6 +62,11 @@ export default function DMAgentTab({ activeWorkspaceId, workspaces }) {
       setConfig(null);
     }
   }, [activeWorkspaceId, workspaces]);
+
+  // Persist DM conversation only when chatState belongs to activeWorkspaceId
+  useEffect(() => {
+    saveWorkspaceDmMessages(activeWorkspaceId, chatState.workspaceId, chatState.messages);
+  }, [chatState, activeWorkspaceId]);
 
   if (!activeWorkspaceId) {
     return (
@@ -72,50 +97,76 @@ export default function DMAgentTab({ activeWorkspaceId, workspaces }) {
     if (!queryText && !forceExport) return;
     if (loading) return;
 
+    const requestWorkspaceId = activeWorkspaceId;
+    const baseMessages = messages;
     const userMessage = queryText || (forceExport ? "Export as markdown" : "");
     setInputValue('');
     setError(null);
 
     // Append user message locally
-    const nextMessages = [...messages, { role: 'user', content: userMessage }];
-    setMessages(nextMessages);
+    const nextMessages = [...baseMessages, { role: 'user', content: userMessage }];
+    setChatState({ workspaceId: requestWorkspaceId, messages: nextMessages });
     setLoading(true);
 
     try {
-      // Map history turns to backend expectation
-      const history = messages.map(m => ({
+      // Send only the latest 10 turns so long sessions never hit backend turn limits
+      const history = baseMessages.slice(-10).map(m => ({
         role: m.role,
         content: m.content
       }));
 
-      const response = await workspaceServices.dm(activeWorkspaceId, {
+      const response = await workspaceServices.dm(requestWorkspaceId, {
         message: userMessage,
         history: history,
         export: forceExport
       });
 
       const reply = response.data;
-      setMessages(prev => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: reply.message,
-          provider: reply.provider,
-          model: reply.model,
-          mode: reply.mode,
-          data_sources: reply.data_sources || [],
-          artifact: reply.artifact || null
-        }
-      ]);
+      const assistantTurn = {
+        role: 'assistant',
+        content: reply.message,
+        provider: reply.provider,
+        model: reply.model,
+        mode: reply.mode,
+        data_sources: reply.data_sources || [],
+        artifact: reply.artifact || null
+      };
+
+      if (activeWorkspaceRef.current !== requestWorkspaceId) {
+        // Persist completed reply under original workspace without polluting the newly selected workspace
+        saveWorkspaceDmMessages(requestWorkspaceId, requestWorkspaceId, [...nextMessages, assistantTurn]);
+        return;
+      }
+
+      setChatState(prev => {
+        if (prev.workspaceId !== requestWorkspaceId) return prev;
+        return {
+          workspaceId: requestWorkspaceId,
+          messages: [...prev.messages, assistantTurn]
+        };
+      });
     } catch (err) {
       console.error(err);
+      if (activeWorkspaceRef.current !== requestWorkspaceId) {
+        saveWorkspaceDmMessages(requestWorkspaceId, requestWorkspaceId, baseMessages);
+        return;
+      }
+      // Roll back the failed optimistic user turn and restore input so history stays clean
+      setChatState({ workspaceId: requestWorkspaceId, messages: baseMessages });
+      if (!forceExport && queryText) {
+        setInputValue(queryText);
+      }
       let errMsg = "Unable to reach the selected AI provider. Check your provider configuration.";
-      if (err.response?.data?.error) {
+      if (err.response?.data?.detail) {
+        errMsg = err.response.data.detail;
+      } else if (err.response?.data?.error) {
         errMsg = err.response.data.error;
       }
       setError(errMsg);
     } finally {
-      setLoading(false);
+      if (activeWorkspaceRef.current === requestWorkspaceId) {
+        setLoading(false);
+      }
     }
   };
 
@@ -272,7 +323,7 @@ export default function DMAgentTab({ activeWorkspaceId, workspaces }) {
         <form onSubmit={handleSend} style={styles.inputForm}>
           <button
             type="button"
-            onClick={() => setMessages([])}
+            onClick={() => setChatState({ workspaceId: activeWorkspaceId, messages: [] })}
             disabled={messages.length === 0 || loading}
             style={{
               ...styles.iconButton,

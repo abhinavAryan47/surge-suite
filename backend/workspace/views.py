@@ -762,17 +762,18 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # Validate history
+        # Validate history (accept longer conversations and keep a sliding window of the latest 10 turns)
         if not isinstance(history, list):
             return Response(
                 {"error": "History must be a list of conversation turns."},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        if len(history) > 10:
+        if len(history) > 50:
             return Response(
-                {"error": "History exceeds the maximum limit of 10 turns."},
+                {"error": "History exceeds the maximum limit of 50 turns."},
                 status=status.HTTP_400_BAD_REQUEST
             )
+        history = history[-10:]
 
         for turn in history:
             if not isinstance(turn, dict):
@@ -809,6 +810,15 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
         except ValueError as err:
             return Response(
                 {"error": f"Unsupported provider: '{provider_name}'."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if is_real and (not workspace.ai_model or workspace.ai_model.strip() == "dev-mock"):
+            return Response(
+                {
+                    "error": f"No valid model selected for '{provider_name}'. Please choose a model in Workspace Settings.",
+                    "detail": f"Workspace '{workspace.name}' is set to provider '{provider_name}' but has ai_model='{model_name}'."
+                },
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -958,6 +968,87 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
                 "artifact": None
             }, status=status.HTTP_200_OK)
 
+        def _is_transient_provider_error(err_text: str) -> bool:
+            if not err_text or not err_text.startswith("Error:"):
+                return False
+            err_lower = err_text.lower()
+            transient_markers = (
+                "status code 429",
+                "status code 502",
+                "status code 503",
+                "status code 504",
+                "read timed out",
+                "connecttimeout",
+                "connectionerror",
+                "failed to connect to model provider",
+            )
+            return any(marker in err_lower for marker in transient_markers)
+
+        def _classify_provider_error(err_text: str) -> str:
+            if not err_text:
+                return "The AI provider returned an empty response."
+            err_lower = err_text.lower()
+            if "status code 429" in err_lower:
+                return "The AI provider rate limit was reached. Please wait a moment or switch models in Settings."
+            if "status code 401" in err_lower or "status code 403" in err_lower:
+                return "AI provider authentication failed. Please verify the configured API key in Settings."
+            if "status code 404" in err_lower:
+                return "The selected AI model was not found on the provider. Please choose an available model in Settings."
+            if "no gemini model selected" in err_lower or "no model selected" in err_lower:
+                return "No AI model is selected for this workspace. Please choose a model in Settings."
+            if any(m in err_lower for m in ("read timed out", "connecttimeout", "connectionerror", "failed to connect to model provider")):
+                return "Connection to the AI provider timed out. Please try again."
+            return "The AI provider returned an unexpected error. Please verify your provider configuration."
+
+        def _call_provider_with_retry(prompt_text: str):
+            out, m = model_provider.generate(
+                prompt_text,
+                system_instruction=system_instruction,
+                api_key=resolved_key,
+                model=model_name
+            )
+            if is_real and _is_transient_provider_error(out):
+                import time
+                time.sleep(1.5)
+                out, m = model_provider.generate(
+                    prompt_text,
+                    system_instruction=system_instruction,
+                    api_key=resolved_key,
+                    model=model_name
+                )
+            return out, m
+
+        def _extract_tool_call(text: str):
+            if not text:
+                return None
+            import re
+            decoder = json.JSONDecoder()
+            candidates = []
+            if text.startswith("{") and text.endswith("}"):
+                candidates.append(text)
+            candidates.extend(re.findall(r'```(?:json)?\s*(\{.*?\})\s*```', text, re.DOTALL))
+            for cand in candidates:
+                try:
+                    obj = json.loads(cand)
+                    if isinstance(obj, dict) and isinstance(obj.get("tool_call"), dict):
+                        return obj["tool_call"]
+                except Exception:
+                    continue
+            # Balanced scan for embedded JSON objects (handles nested arguments)
+            idx = 0
+            while idx < len(text):
+                brace_pos = text.find("{", idx)
+                if brace_pos == -1:
+                    break
+                try:
+                    obj, _ = decoder.raw_decode(text, brace_pos)
+                    if isinstance(obj, dict) and isinstance(obj.get("tool_call"), dict):
+                        return obj["tool_call"]
+                except Exception:
+                    pass
+                idx = brace_pos + 1
+            return None
+
         try:
             while step < max_steps:
                 step += 1
@@ -965,51 +1056,22 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
                 if loop_turns:
                     current_prompt += "\n\n" + "\n\n".join(loop_turns)
 
-                output, mode = model_provider.generate(
-                    current_prompt,
-                    system_instruction=system_instruction,
-                    api_key=resolved_key,
-                    model=model_name
-                )
+                output, mode = _call_provider_with_retry(current_prompt)
                 if mode:
                     mode_used = mode
 
                 if not output or output.startswith("Error:"):
-                    # If provider failed, return 400
                     mcp_registry.shutdown()
                     return Response(
-                        {"error": "Unable to reach the selected AI provider. Check your provider configuration."},
+                        {
+                            "error": "Unable to reach the selected AI provider. Check your provider configuration.",
+                            "detail": _classify_provider_error(output)
+                        },
                         status=status.HTTP_400_BAD_REQUEST
                     )
 
-                # Check if output contains a tool call
-                tool_call_match = None
                 clean_output = output.strip()
-
-                # Try parsing raw json or code-blocked json
-                import re
-                json_candidates = []
-                if clean_output.startswith("{") and clean_output.endswith("}"):
-                    json_candidates.append(clean_output)
-                
-                # Regex for markdown codeblock json
-                code_matches = re.findall(r'```(?:json)?\s*(\{.*?\})\s*```', clean_output, re.DOTALL)
-                json_candidates.extend(code_matches)
-
-                # Look for {"tool_call": ...} anywhere in text
-                generic_match = re.search(r'\{\s*"tool_call"\s*:\s*\{.*?\}\s*\}', clean_output, re.DOTALL)
-                if generic_match:
-                    json_candidates.append(generic_match.group(0))
-
-                parsed_tool_call = None
-                for cand in json_candidates:
-                    try:
-                        data = json.loads(cand)
-                        if isinstance(data, dict) and "tool_call" in data and isinstance(data["tool_call"], dict):
-                            parsed_tool_call = data["tool_call"]
-                            break
-                    except Exception:
-                        continue
+                parsed_tool_call = _extract_tool_call(clean_output)
 
                 # If in simulated mode and user asked for workspace data but model didn't call tool, help guide it
                 if not parsed_tool_call and not is_real:
@@ -1050,6 +1112,22 @@ class WorkspaceViewSet(viewsets.ModelViewSet):
                     loop_turns.append(f"Assistant Tool Call: {json.dumps({'tool_call': parsed_tool_call})}")
                     loop_turns.append(f"Tool Result ({tool_name}): {json.dumps(tool_result)}")
                     continue
+                elif parsed_tool_call and step >= max_steps:
+                    # Synthesize a final natural-language answer instead of leaking raw tool_call JSON
+                    synth_prompt = (
+                        current_prompt
+                        + "\n\nProvide your final natural-language markdown answer to the user based on the tool results collected so far. Do NOT output a tool_call JSON."
+                    )
+                    synth_out, synth_mode = _call_provider_with_retry(synth_prompt)
+                    if synth_mode:
+                        mode_used = synth_mode
+                    if synth_out and not synth_out.startswith("Error:") and not _extract_tool_call(synth_out.strip()):
+                        final_message = synth_out.strip()
+                    elif last_structured_data is not None:
+                        final_message = f"Here is the workspace data retrieved for **{last_topic}**:\n```json\n{json.dumps(last_structured_data, indent=2)}\n```"
+                    else:
+                        final_message = "I reached the maximum lookup steps for this request. Please try asking a more specific question."
+                    break
                 else:
                     # Final response reached
                     final_message = clean_output

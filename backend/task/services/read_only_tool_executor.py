@@ -75,7 +75,7 @@ NATIVE_READ_TOOLS = {
     },
     "workspace_data.list_requests": {
         "name": "workspace_data.list_requests",
-        "description": "List institutional requests and their lifecycle decision statuses.",
+        "description": "List institutional requests (including grievances, certificates, maintenance, and lab bookings shown in Review Center) and their lifecycle decision statuses.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -85,6 +85,18 @@ NATIVE_READ_TOOLS = {
                     "description": "Optional filter for request status"
                 }
             }
+        },
+        "access": ACCESS_READ
+    },
+    "workspace_data.get_request": {
+        "name": "workspace_data.get_request",
+        "description": "Get full details (description, payload, decision status, reason) for a specific institutional request or grievance (including both WorkspaceRequest and GrievanceEscalation records) by UUID, exact display_id, or ID suffix (e.g. '9').",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "request_id": {"type": "string", "description": "UUID, display_id, or ending characters of display_id"}
+            },
+            "required": ["request_id"]
         },
         "access": ACCESS_READ
     }
@@ -245,6 +257,11 @@ class ReadOnlyToolExecutor:
             elif tool_name == "workspace_data.list_requests":
                 status_filter = arguments.get("status_filter", "all")
                 return WorkspaceReadService.list_workspace_requests(self.user, self.workspace, status_filter)
+            elif tool_name == "workspace_data.get_request":
+                req_id = str(arguments.get("request_id", "")).strip()
+                if not req_id:
+                    return {"error": "request_id is required."}
+                return WorkspaceReadService.get_workspace_request(self.user, self.workspace, req_id)
             else:
                 return {"error": f"Unknown native tool '{tool_name}'."}
         except PermissionDenied as e:

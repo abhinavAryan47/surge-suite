@@ -744,6 +744,152 @@ class WorkspaceDMAgentTestCase(TestCase):
         self.assertIn("[Simulated Response]", data["message"])
         self.assertEqual(data["mode"], "SIMULATED")
 
+    def test_long_history_sliding_window_succeeds(self):
+        self.client.force_login(self.user_a)
+        with patch('requests.post') as mock_post:
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.json.return_value = {
+                'candidates': [{'content': {'parts': [{'text': 'Continued cleanly.'}]}}]
+            }
+            mock_post.return_value = mock_resp
+
+            history = []
+            for i in range(14):
+                role = "user" if i % 2 == 0 else "assistant"
+                history.append({"role": role, "content": f"Turn {i}"})
+
+            url = reverse('workspace-dm', kwargs={'pk': self.workspace_a.id})
+            response = self.client.post(
+                url,
+                json.dumps({"message": "Latest question", "history": history}),
+                content_type="application/json"
+            )
+            self.assertEqual(response.status_code, 200)
+            called_prompt = mock_post.call_args[1]["json"]["contents"][0]["parts"][0]["text"]
+            self.assertNotIn("Turn 0", called_prompt)
+            self.assertIn("Turn 13", called_prompt)
+
+    def test_nested_tool_call_arguments_parsed_and_executed(self):
+        self.client.force_login(self.user_a)
+        with patch('requests.post') as mock_post:
+            tool_resp = MagicMock()
+            tool_resp.status_code = 200
+            tool_resp.json.return_value = {
+                'candidates': [{'content': {'parts': [{
+                    'text': 'Let me check that: {"tool_call": {"name": "workspace_data.list_requests", "arguments": {"status_filter": "ongoing"}}}'
+                }]}}]
+            }
+            final_resp = MagicMock()
+            final_resp.status_code = 200
+            final_resp.json.return_value = {
+                'candidates': [{'content': {'parts': [{'text': 'You have no ongoing requests.'}]}}]
+            }
+            mock_post.side_effect = [tool_resp, final_resp]
+
+            url = reverse('workspace-dm', kwargs={'pk': self.workspace_a.id})
+            response = self.client.post(
+                url,
+                json.dumps({"message": "Show ongoing requests"}),
+                content_type="application/json"
+            )
+            self.assertEqual(response.status_code, 200)
+            data = json.loads(response.content)
+            self.assertEqual(data["message"], "You have no ongoing requests.")
+            self.assertEqual(data["data_sources"], [{"type": "database", "source": "list_requests"}])
+
+    def test_provider_rate_limit_retries_once_and_succeeds(self):
+        self.client.force_login(self.user_a)
+        with patch('requests.post') as mock_post, patch('time.sleep'):
+            rate_resp = MagicMock()
+            rate_resp.status_code = 429
+            rate_resp.text = "Rate limit exceeded"
+            ok_resp = MagicMock()
+            ok_resp.status_code = 200
+            ok_resp.json.return_value = {
+                'candidates': [{'content': {'parts': [{'text': 'Recovered after retry.'}]}}]
+            }
+            mock_post.side_effect = [rate_resp, ok_resp]
+
+            url = reverse('workspace-dm', kwargs={'pk': self.workspace_a.id})
+            response = self.client.post(
+                url,
+                json.dumps({"message": "Hello"}),
+                content_type="application/json"
+            )
+            self.assertEqual(response.status_code, 200)
+            data = json.loads(response.content)
+            self.assertEqual(data["message"], "Recovered after retry.")
+            self.assertEqual(mock_post.call_count, 2)
+
+    def test_dm_list_grievances_and_get_request_by_suffix(self):
+        from task.models import WorkspaceRequest
+        from task.services.read_only_tool_executor import ReadOnlyToolExecutor
+
+        WorkspaceRequest.objects.create(
+            display_id="REQ-2026-009",
+            workspace=self.workspace_a,
+            requester=self.user_a,
+            request_type="GRIEVANCE",
+            title="Hostel Wi-Fi outage",
+            description="Router on 3rd floor is down since morning.",
+            payload={"department": "IT"},
+            decision_status="UNDER_REVIEW",
+        )
+
+        executor = ReadOnlyToolExecutor(user=self.user_a, workspace=self.workspace_a)
+        g_res = executor.execute("workspace_data.list_grievances", {})
+        self.assertEqual(g_res["count"], 1)
+        self.assertEqual(g_res["grievances"][0]["display_id"], "REQ-2026-009")
+        self.assertIn("Router on 3rd floor", g_res["grievances"][0]["description"])
+
+        r_res = executor.execute("workspace_data.get_request", {"request_id": "9"})
+        self.assertEqual(r_res["display_id"], "REQ-2026-009")
+        self.assertEqual(r_res["title"], "Hostel Wi-Fi outage")
+        self.assertEqual(r_res["payload"], {"department": "IT"})
+
+    def test_dm_get_request_falls_back_to_grievance_escalation(self):
+        from task.models import GrievanceEscalation
+        from task.services.read_only_tool_executor import ReadOnlyToolExecutor
+
+        grievance = GrievanceEscalation.objects.create(
+            workspace=self.workspace_a,
+            user=self.user_a,
+            subject="Lab AC broken",
+            description="Cooling unit in Lab 2 is leaking.",
+            department="Facilities",
+            status="OPEN",
+        )
+        suffix = str(grievance.id)[-6:]
+        executor = ReadOnlyToolExecutor(user=self.user_a, workspace=self.workspace_a)
+        res = executor.execute("workspace_data.get_request", {"request_id": suffix})
+        self.assertEqual(res["source"], "grievance_escalation")
+        self.assertEqual(res["subject"], "Lab AC broken")
+        self.assertIn("Cooling unit in Lab 2", res["description"])
+
+    def test_permanent_400_with_rate_text_does_not_retry_and_sanitizes_error(self):
+        self.client.force_login(self.user_a)
+        with patch('requests.post') as mock_post, patch('time.sleep'):
+            bad_resp = MagicMock()
+            bad_resp.status_code = 400
+            bad_resp.text = "Invalid rate parameter in upstream internal-host.local"
+            mock_post.return_value = bad_resp
+
+            url = reverse('workspace-dm', kwargs={'pk': self.workspace_a.id})
+            response = self.client.post(
+                url,
+                json.dumps({"message": "Hello"}),
+                content_type="application/json"
+            )
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(mock_post.call_count, 1)
+            data = json.loads(response.content)
+            self.assertNotIn("internal-host.local", json.dumps(data))
+            self.assertEqual(
+                data["detail"],
+                "The AI provider returned an unexpected error. Please verify your provider configuration."
+            )
+
     def test_workspace_system_prompt_default_and_update(self):
         self.assertEqual(self.workspace_a.system_prompt, "")
         self.workspace_a.system_prompt = "You are a specialized code reviewer."

@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/((?!assets/|favicon|surge-).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

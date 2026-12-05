@@ -143,7 +143,7 @@ export const workspaceServices = {
    * Send a direct message to the agent inside the workspace.
    */
   dm(id, data) {
-    return api.post(`/workspaces/${id}/dm/`, data);
+    return api.post(`/workspaces/${id}/dm/`, data, { timeout: 95000 });
   },
 
   /**
